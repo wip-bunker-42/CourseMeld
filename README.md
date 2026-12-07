@@ -33,7 +33,7 @@ python tools/validate_package.py --archive coursemeld-skill.zip
 
 Abdullah Mansour · https://aimansour.com/ · abdullahmansour.marketing@gmail.com
 
-الإصدار 2.2.0 — `wip-bunker-42/CourseMeld`.
+الإصدار 2.2.1 — `wip-bunker-42/CourseMeld`.
 
 [Proprietary Skill End-User License Agreement (EULA)](LICENSE). الرخصة الأصلية مرفقة أيضًا داخل حزمة المهارة.
 
