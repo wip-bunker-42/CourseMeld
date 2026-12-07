@@ -1,4 +1,4 @@
-"""Prepare Office layout and embed the complete bundled IBM Plex fonts."""
+"""Prepare CourseMeld layouts and embed complete local Arial fonts."""
 
 import argparse
 from pathlib import Path, PurePosixPath
@@ -11,6 +11,7 @@ from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 
 from lxml import etree as ET
 
+from arial_fonts import FAMILY, arial_faces
 from course_delivery import CONTENT_TYPES, MAIN_TYPES, PACKAGE_RELATIONS, inspect_office, local_name, relationship_target
 
 
@@ -19,13 +20,9 @@ P = "{http://schemas.openxmlformats.org/presentationml/2006/main}"
 A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
 REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 RID = f"{{{REL}}}id"
-FONT_DIR = Path(__file__).resolve().parents[1] / "assets" / "fonts"
-LATIN = "IBM Plex Sans"
-ARABIC = "IBM Plex Sans Arabic"
-FAMILIES = {
-    LATIN: ("IBMPlexSans", ("Regular", "Bold", "Italic", "BoldItalic")),
-    ARABIC: ("IBMPlexSansArabic", ("Regular", "Bold")),
-}
+WORD_INK = "000000"
+WORD_SHADING = "F2F2F2"
+ADDITION = "F79646"
 WORD_CONTENT = "application/vnd.openxmlformats-officedocument.wordprocessingml"
 WORD_FONT = "application/vnd.openxmlformats-officedocument.obfuscatedFont"
 SLIDE_FONT = "application/x-fontdata"
@@ -260,7 +257,7 @@ def word_part(package, kind, tag):
     return part, root
 
 
-def select_word_fonts(package):
+def apply_word_design(package):
     _, styles = word_part(package, "styles", "styles")
     defaults = styles.find(W + "docDefaults")
     if defaults is None:
@@ -275,6 +272,12 @@ def select_word_fonts(package):
         run = ET.SubElement(props, W + "rPr")
     if run.find(W + "rFonts") is None:
         run.insert(0, ET.Element(W + "rFonts"))
+    if run.find(W + "color") is None:
+        after = {W + name for name in (
+            "rStyle", "rFonts", "b", "bCs", "i", "iCs", "caps", "smallCaps", "strike", "dstrike", "outline",
+            "shadow", "emboss", "imprint", "noProof", "snapToGrid", "vanish", "webHidden",
+        )}
+        ordered(run, ET.Element(W + "color"), after)
 
     stories = list(word_stories(package))
     if styles not in stories:
@@ -286,8 +289,28 @@ def select_word_fonts(package):
             for attribute in tuple(fonts.attrib):
                 if local_name(attribute).lower() in {"asciitheme", "hansitheme", "cstheme"}:
                     del fonts.attrib[attribute]
-            for key, value in (("ascii", LATIN), ("hAnsi", LATIN), ("cs", ARABIC)):
-                fonts.set(W + key, value)
+            for key in ("ascii", "hAnsi", "cs"):
+                fonts.set(W + key, FAMILY)
+        for color in root.iter(W + "color"):
+            for key in ("themeColor", "themeTint", "themeShade"):
+                color.attrib.pop(W + key, None)
+            output = ADDITION if color.get(W + "val", "").upper() == ADDITION else WORD_INK
+            color.set(W + "val", output)
+        for shade in root.iter(W + "shd"):
+            if shade.get(W + "val") == "nil":
+                continue
+            fill = shade.get(W + "fill", "auto").upper()
+            if fill not in {"AUTO", "FFFFFF"} or shade.get(W + "themeFill"):
+                for key in ("themeFill", "themeFillTint", "themeFillShade", "themeColor", "themeTint", "themeShade"):
+                    shade.attrib.pop(W + key, None)
+                shade.set(W + "val", "clear")
+                shade.set(W + "fill", WORD_SHADING)
+        for group in root.iter(*(W + tag for tag in ("pBdr", "tblBorders", "tcBorders", "pgBorders"))):
+            for border in group:
+                if border.get(W + "val") not in {"nil", "none"}:
+                    for key in ("themeColor", "themeTint", "themeShade"):
+                        border.attrib.pop(W + key, None)
+                    border.set(W + "color", WORD_INK)
 
 
 def obfuscate(data, key):
@@ -295,8 +318,32 @@ def obfuscate(data, key):
     return bytes(value ^ mask[index % 16] for index, value in enumerate(data[:32])) + data[32:]
 
 
-def embed_word_fonts(package):
-    select_word_fonts(package)
+def remove_legacy_course_fonts(package, source, container, slide=False):
+    retired = {}
+    relationships = package.relationships(source)
+    for rel in tuple(relationships):
+        if rel.get("Type") == f"{REL}/font" and rel.get("TargetMode") != "External":
+            target = relationship_target(source, rel.get("Target"))
+            if PurePosixPath(target).name.startswith("CourseMeld-IBMPlex"):
+                retired[rel.get("Id")] = target
+                relationships.remove(rel)
+    if not retired:
+        return
+    for item in tuple(container):
+        faces = [face for face in item if face.get(RID) in retired]
+        for face in faces:
+            item.remove(face)
+        if slide and faces and len(item) == 1:
+            container.remove(item)
+    types = package.xml("[Content_Types].xml")
+    for target in retired.values():
+        package.parts.pop(target, None)
+        for override in types.findall(CONTENT_TYPES + "Override"):
+            if override.get("PartName") == "/" + target:
+                types.remove(override)
+
+
+def embed_word_fonts(package, faces):
     table_path, table = word_part(package, "fontTable", "fonts")
     _, settings = word_part(package, "settings", "settings")
     prior = {W + name for name in (
@@ -304,31 +351,31 @@ def embed_word_fonts(package):
         "doNotDisplayPageBoundaries", "displayBackgroundShape", "printPostScriptOverText",
         "printFractionalCharacterWidth", "printFormsData",
     )}
-    for flag, value in (("embedTrueTypeFonts", "1"), ("saveSubsetFonts", "0")):
+    for flag, value in (("embedTrueTypeFonts", "1"), ("embedSystemFonts", "1"), ("saveSubsetFonts", "0")):
         node = settings.find(W + flag)
         if node is None:
             node = ordered(settings, ET.Element(W + flag), prior)
         node.set(W + "val", value)
-        prior.update({W + flag, W + "embedSystemFonts"})
+        prior.add(W + flag)
 
-    for family, (stem, faces) in FAMILIES.items():
-        font = next((item for item in table.findall(W + "font") if item.get(W + "name") == family), None)
-        if font is None:
-            font = ET.SubElement(table, W + "font", {W + "name": family})
-        for child in tuple(font):
-            if local_name(child.tag).startswith("embed"):
-                font.remove(child)
-        for face in faces:
-            basename = f"{stem}-{face}"
-            part = posixpath.join(posixpath.dirname(table_path), "fonts", f"CourseMeld-{basename}.odttf")
-            key = uuid5(NAMESPACE_URL, "https://github.com/IBM/plex/" + basename)
-            package.parts[part] = obfuscate((FONT_DIR / f"{basename}.ttf").read_bytes(), key)
-            package.content_type(part, WORD_FONT)
-            ET.SubElement(font, W + f"embed{face}", {
-                W + "fontKey": "{" + str(key).upper() + "}",
-                W + "subsetted": "0",
-                RID: package.link(table_path, "font", part),
-            })
+    remove_legacy_course_fonts(package, table_path, table)
+    font = next((item for item in table.findall(W + "font") if item.get(W + "name") == FAMILY), None)
+    if font is None:
+        font = ET.SubElement(table, W + "font", {W + "name": FAMILY})
+    for child in tuple(font):
+        if local_name(child.tag).startswith("embed"):
+            font.remove(child)
+    for face, (ttf, _) in faces.items():
+        basename = f"{FAMILY}-{face}"
+        part = posixpath.join(posixpath.dirname(table_path), "fonts", f"CourseMeld-{basename}.odttf")
+        key = uuid5(NAMESPACE_URL, "https://github.com/wip-bunker-42/CourseMeld/" + basename)
+        package.parts[part] = obfuscate(ttf, key)
+        package.content_type(part, WORD_FONT)
+        ET.SubElement(font, W + f"embed{face}", {
+            W + "fontKey": "{" + str(key).upper() + "}",
+            W + "subsetted": "0",
+            RID: package.link(table_path, "font", part),
+        })
 
 
 def select_slide_fonts(package):
@@ -340,9 +387,9 @@ def select_slide_fonts(package):
             if run.find(A + "rPr") is None:
                 run.insert(0, ET.Element(A + "rPr"))
         for properties in root.iter(*DRAWING_STYLES):
-            for name, family, following in (
-                ("latin", LATIN, {"ea", "cs", "sym", "hlinkClick", "hlinkMouseOver", "extLst"}),
-                ("cs", ARABIC, {"sym", "hlinkClick", "hlinkMouseOver", "extLst"}),
+            for name, following in (
+                ("latin", {"ea", "cs", "sym", "hlinkClick", "hlinkMouseOver", "extLst"}),
+                ("cs", {"sym", "hlinkClick", "hlinkMouseOver", "extLst"}),
             ):
                 font = properties.find(A + name)
                 if font is None:
@@ -350,17 +397,14 @@ def select_slide_fonts(package):
                                  len(properties))
                     font = ET.Element(A + name)
                     properties.insert(index, font)
-                font.set("typeface", family)
+                font.set("typeface", FAMILY)
         for scheme in root.iter(A + "fontScheme"):
             for font in scheme.iter(A + "latin", A + "cs", A + "font"):
-                if font.tag == A + "latin":
-                    font.set("typeface", LATIN)
-                elif font.tag == A + "cs" or font.get("script") == "Arab":
-                    font.set("typeface", ARABIC)
+                if font.tag in {A + "latin", A + "cs"} or font.get("script") == "Arab":
+                    font.set("typeface", FAMILY)
 
 
-def embed_slide_fonts(package):
-    select_slide_fonts(package)
+def embed_slide_fonts(package, faces):
     root = package.xml(package.main)
     root.set("embedTrueTypeFonts", "1")
     root.set("saveSubsetFonts", "0")
@@ -370,23 +414,22 @@ def embed_slide_fonts(package):
             P + name for name in ("sldMasterIdLst", "notesMasterIdLst", "handoutMasterIdLst", "sldIdLst",
                                   "sldSz", "notesSz", "smartTags")
         })
+    remove_legacy_course_fonts(package, package.main, fonts, slide=True)
     for item in tuple(fonts):
         font = item.find(P + "font")
-        if font is not None and font.get("typeface") in FAMILIES:
+        if font is not None and font.get("typeface") == FAMILY:
             fonts.remove(item)
-    for family, (stem, faces) in FAMILIES.items():
-        item = ET.SubElement(fonts, P + "embeddedFont")
-        ET.SubElement(item, P + "font", typeface=family)
-        for face in faces:
-            basename = f"{stem}-{face}"
-            part = posixpath.join(posixpath.dirname(package.main), "fonts", f"CourseMeld-{basename}.fntdata")
-            package.parts[part] = (FONT_DIR / f"{basename}.eot").read_bytes()
-            package.content_type(part, SLIDE_FONT)
-            tag = face[0].lower() + face[1:]
-            ET.SubElement(item, P + tag, {RID: package.link(package.main, "font", part)})
+    item = ET.SubElement(fonts, P + "embeddedFont")
+    ET.SubElement(item, P + "font", typeface=FAMILY)
+    for face, (_, eot) in faces.items():
+        part = posixpath.join(posixpath.dirname(package.main), "fonts", f"CourseMeld-{FAMILY}-{face}.fntdata")
+        package.parts[part] = eot
+        package.content_type(part, SLIDE_FONT)
+        tag = face[0].lower() + face[1:]
+        ET.SubElement(item, P + tag, {RID: package.link(package.main, "font", part)})
 
 
-def verify_full_fonts(package, suffix):
+def verify_full_fonts(package, suffix, faces):
     word = suffix == ".docx"
     if word:
         source = package.related(package.main, "fontTable")
@@ -407,24 +450,22 @@ def verify_full_fonts(package, suffix):
         entries = {item.find(P + "font").get("typeface"): item
                    for item in root.findall(f"{P}embeddedFontLst/{P}embeddedFont") if item.find(P + "font") is not None}
 
-    for family, (stem, faces) in FAMILIES.items():
-        entry = entries.get(family)
-        for face in faces:
-            tag = W + f"embed{face}" if word else P + face[0].lower() + face[1:]
-            node = None if entry is None else entry.find(tag)
-            if node is None:
-                raise ValueError(f"missing full embedded font: {family} {face}")
-            data = package.parts[package.target_for(source, node.get(RID))]
-            if word:
-                if office_switch(node, W + "subsetted") and node.get(W + "subsetted") is not None:
-                    raise ValueError(f"subsetted embedded font: {family} {face}")
-                data = obfuscate(data, UUID(node.get(W + "fontKey", "")))
-            extension = "ttf" if word else "eot"
-            if data != (FONT_DIR / f"{stem}-{face}.{extension}").read_bytes():
-                raise ValueError(f"embedded font differs from the complete bundled font: {family} {face}")
+    entry = entries.get(FAMILY)
+    for face, (ttf, eot) in faces.items():
+        tag = W + f"embed{face}" if word else P + face[0].lower() + face[1:]
+        node = None if entry is None else entry.find(tag)
+        if node is None:
+            raise ValueError(f"missing full embedded font: {FAMILY} {face}")
+        data = package.parts[package.target_for(source, node.get(RID))]
+        if word:
+            if office_switch(node, W + "subsetted") and node.get(W + "subsetted") is not None:
+                raise ValueError(f"subsetted embedded font: {FAMILY} {face}")
+            data = obfuscate(data, UUID(node.get(W + "fontKey", "")))
+        if data != (ttf if word else eot):
+            raise ValueError(f"embedded font differs from the complete local font: {FAMILY} {face}")
 
 
-def prepare(source, output, final_design):
+def prepare(source, output, final_design, font_dir):
     suffix = source.suffix.lower()
     if suffix != output.suffix.lower() or source.resolve() == output.resolve():
         raise ValueError("use a separate output file with the same Office extension")
@@ -437,11 +478,14 @@ def prepare(source, output, final_design):
         raise ValueError("preparation expects the Word or PowerPoint Transitional Office format")
     if suffix == ".docx":
         align_word_stories(package)
+        apply_word_design(package)
     else:
         prepare_slide_layout(package)
+        select_slide_fonts(package)
     if final_design:
-        (embed_word_fonts if suffix == ".docx" else embed_slide_fonts)(package)
-        verify_full_fonts(package, suffix)
+        faces = arial_faces(font_dir)
+        (embed_word_fonts if suffix == ".docx" else embed_slide_fonts)(package, faces)
+        verify_full_fonts(package, suffix, faces)
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output.parent) as folder:
         candidate = Path(folder) / output.name
@@ -456,21 +500,24 @@ def main():
     create = commands.add_parser("prepare", help="create a checked copy, preserving the input")
     create.add_argument("source", type=Path)
     create.add_argument("output", type=Path)
-    create.add_argument("--final-design", action="store_true", help="apply and fully embed the bundled IBM Plex fonts")
-    verify = commands.add_parser("verify", help="verify the full embedded IBM Plex font parts")
+    create.add_argument("--final-design", action="store_true", help="fully embed local Arial TrueType faces")
+    create.add_argument("--font-dir", type=Path, help="directory of licensed Arial TrueType files")
+    verify = commands.add_parser("verify", help="verify complete Arial font parts created with prepare")
     verify.add_argument("files", type=Path, nargs="+")
+    verify.add_argument("--font-dir", type=Path, help="directory of the original licensed Arial files")
     args = parser.parse_args()
 
     try:
         if args.command == "prepare":
-            prepare(args.source, args.output, args.final_design)
+            prepare(args.source, args.output, args.final_design, args.font_dir)
             print(f"PASS: {args.output.name}")
         else:
+            faces = arial_faces(args.font_dir)
             for path in args.files:
                 suffix = path.suffix.lower()
                 inspect_office(path, suffix)
-                verify_full_fonts(OfficePackage(path), suffix)
-                print(f"PASS: all six full IBM Plex font faces in {path.name}")
+                verify_full_fonts(OfficePackage(path), suffix, faces)
+                print(f"PASS: all four full Arial font faces in {path.name}")
     except (BadZipFile, ET.XMLSyntaxError, KeyError, OSError, ValueError) as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1

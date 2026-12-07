@@ -8,15 +8,40 @@ from uuid import UUID
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
+from fontTools.fontBuilder import FontBuilder
+from fontTools.pens.ttGlyphPen import TTGlyphPen
+
 from test_course_delivery import write_document, write_presentation
 
 
 SKILL = Path(__file__).resolve().parents[1] / "coursemeld"
 SCRIPT = SKILL / "scripts" / "office_finish.py"
-FONTS = SKILL / "assets" / "fonts"
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 P = "{http://schemas.openxmlformats.org/presentationml/2006/main}"
 A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+
+
+def write_test_fonts(directory, fs_type=8):
+    for filename, style, flags in (
+        ("arial.ttf", "Regular", 0x40), ("arialbd.ttf", "Bold", 0x20),
+        ("ariali.ttf", "Italic", 1), ("arialbi.ttf", "Bold Italic", 0x21),
+    ):
+        builder = FontBuilder(1000, isTTF=True)
+        glyphs = [".notdef", "A", "alef"]
+        builder.setupGlyphOrder(glyphs)
+        builder.setupCharacterMap({65: "A", 0x0627: "alef"})
+        builder.setupGlyf({glyph: TTGlyphPen(None).glyph() for glyph in glyphs})
+        builder.setupHorizontalMetrics({glyph: (500, 0) for glyph in glyphs})
+        builder.setupHorizontalHeader(ascent=800, descent=-200)
+        builder.setupNameTable({
+            "familyName": "Arial", "styleName": style, "fullName": "Arial " + style,
+            "psName": "Arial-Test-" + style.replace(" ", ""), "version": "Version 1.0",
+        })
+        builder.font["head"].macStyle = (flags >> 5 & 1) | ((flags & 1) << 1)
+        builder.setupOS2(fsType=fs_type, fsSelection=flags, usWeightClass=700 if flags & 0x20 else 400,
+                         sTypoAscender=800, sTypoDescender=-200, usWinAscent=800, usWinDescent=200)
+        builder.setupPost()
+        builder.save(directory / filename)
 
 
 def edit_part(source, destination, part_name, edit):
@@ -66,44 +91,86 @@ class OfficeFinishTests(unittest.TestCase):
 
     def test_final_design_embeds_full_fonts_and_rejects_unprepared_files(self):
         with TemporaryDirectory() as folder:
+            fonts = Path(folder, "fonts")
+            fonts.mkdir()
+            write_test_fonts(fonts)
             files = []
             for suffix, writer in (("docx", write_document), ("pptx", write_presentation)):
                 source = Path(folder, f"in.{suffix}")
                 output = Path(folder, f"out.{suffix}")
                 writer(source)
-                self.assertNotEqual(self.run_tool("verify", source).returncode, 0)
-                result = self.run_tool("prepare", source, output, "--final-design")
+                self.assertNotEqual(self.run_tool("verify", source, "--font-dir", fonts).returncode, 0)
+                result = self.run_tool("prepare", source, output, "--final-design", "--font-dir", fonts)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 files.append(output)
 
-            result = self.run_tool("verify", *files)
+            result = self.run_tool("verify", *files, "--font-dir", fonts)
             self.assertEqual(result.returncode, 0, result.stderr)
             with ZipFile(files[0]) as word:
                 table = ET.fromstring(word.read("word/fontTable.xml"))
-                arabic = next(font for font in table if font.get(f"{W}name") == "IBM Plex Sans Arabic")
-                face = arabic.find(f"{W}embedRegular")
+                arial = next(font for font in table if font.get(f"{W}name") == "Arial")
+                face = arial.find(f"{W}embedRegular")
                 key = UUID(face.get(f"{W}fontKey")).bytes[::-1]
-                font = word.read("word/fonts/CourseMeld-IBMPlexSansArabic-Regular.odttf")
+                font = word.read("word/fonts/CourseMeld-Arial-Regular.odttf")
                 decoded = bytes(value ^ key[i % 16] for i, value in enumerate(font[:32])) + font[32:]
-                self.assertEqual(decoded, (FONTS / "IBMPlexSansArabic-Regular.ttf").read_bytes())
+                self.assertEqual(decoded, (fonts / "arial.ttf").read_bytes())
             with ZipFile(files[1]) as slides:
                 main = ET.fromstring(slides.read("ppt/presentation.xml"))
                 self.assertEqual(main.get("saveSubsetFonts"), "0")
-                binary = slides.read("ppt/fonts/CourseMeld-IBMPlexSansArabic-Regular.fntdata")
-                self.assertEqual(binary, (FONTS / "IBMPlexSansArabic-Regular.eot").read_bytes())
-                self.assertFalse(struct.unpack_from("<I", binary, 12)[0] & 1)
-                self.assertEqual(len(main.find(f"{P}embeddedFontLst")), 2)
+                binary = slides.read("ppt/fonts/CourseMeld-Arial-Regular.fntdata")
+                total, face_size, _, flags = struct.unpack_from("<4I", binary)
+                self.assertEqual(total, len(binary))
+                self.assertEqual(binary[-face_size:], (fonts / "arial.ttf").read_bytes())
+                self.assertFalse(flags & 1)
+                self.assertEqual(len(main.find(f"{P}embeddedFontLst")), 1)
 
     def test_final_design_can_be_reapplied_without_duplicate_font_parts(self):
         with TemporaryDirectory() as folder:
+            fonts = Path(folder, "fonts")
+            fonts.mkdir()
+            write_test_fonts(fonts)
             source, first, second = (Path(folder, name) for name in ("in.docx", "a.docx", "b.docx"))
             write_document(source)
             for before, after in ((source, first), (first, second)):
-                result = self.run_tool("prepare", before, after, "--final-design")
+                result = self.run_tool("prepare", before, after, "--final-design", "--font-dir", fonts)
                 self.assertEqual(result.returncode, 0, result.stderr)
             with ZipFile(first) as original, ZipFile(second) as updated:
                 self.assertEqual(set(original.namelist()), set(updated.namelist()))
                 self.assertEqual(original.read("word/_rels/fontTable.xml.rels"), updated.read("word/_rels/fontTable.xml.rels"))
+
+    def test_preview_only_font_cannot_be_embedded_in_an_editable_delivery(self):
+        with TemporaryDirectory() as folder:
+            fonts = Path(folder, "fonts")
+            fonts.mkdir()
+            write_test_fonts(fonts, fs_type=4)
+            source, output = Path(folder, "in.docx"), Path(folder, "out.docx")
+            write_document(source)
+            result = self.run_tool("prepare", source, output, "--final-design", "--font-dir", fonts)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("editable embedding", result.stderr)
+            self.assertFalse(output.exists())
+
+    def test_word_draft_uses_academic_palette_without_recoloring_additions(self):
+        def add_styled_runs(root):
+            paragraph = root.find(f".//{W}p")
+            for text, color in (("Academic text", "0F172A"), ("Addition", "f79646")):
+                run = ET.SubElement(paragraph, f"{W}r")
+                props = ET.SubElement(run, f"{W}rPr")
+                ET.SubElement(props, f"{W}rFonts", {f"{W}asciiTheme": "minorHAnsi"})
+                ET.SubElement(props, f"{W}color", {f"{W}val": color})
+                ET.SubElement(props, f"{W}shd", {f"{W}val": "clear", f"{W}fill": "DDEBF7"})
+                ET.SubElement(run, f"{W}t").text = text
+        with TemporaryDirectory() as folder:
+            seed, source, output = (Path(folder, name) for name in ("seed.docx", "in.docx", "out.docx"))
+            write_document(seed)
+            edit_part(seed, source, "word/document.xml", add_styled_runs)
+            result = self.run_tool("prepare", source, output)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with ZipFile(output) as prepared:
+                root = ET.fromstring(prepared.read("word/document.xml"))
+                self.assertEqual([n.get(f"{W}val") for n in root.iter(f"{W}color")], ["000000", "F79646"])
+                self.assertEqual([n.get(f"{W}fill") for n in root.iter(f"{W}shd")], ["F2F2F2", "F2F2F2"])
+                self.assertEqual([n.get(f"{W}cs") for n in root.iter(f"{W}rFonts")], ["Arial", "Arial"])
 
     def test_word_arabic_tables_keep_logical_cell_order(self):
         def add_tables(root):
@@ -165,7 +232,10 @@ class OfficeFinishTests(unittest.TestCase):
                 self.assertEqual(root.find(f".//{A}tblPr").get("rtl"), "1")
                 self.assertEqual([n.text for n in root.findall(f".//{A}tc/{A}txBody/{A}p/{A}r/{A}t")],
                                  ["الطلب", "زمن التجهيز", "12"])
-                self.assertNotIn("ppt/fonts/CourseMeld-IBMPlexSans-Regular.fntdata", prepared.namelist())
+                faces = [n for n in root.iter() if n.tag in {f"{A}cs", f"{A}latin"}]
+                self.assertTrue(all(n.get("typeface") == "Arial" for n in faces))
+                self.assertIsNotNone(root.find(f".//{A}rPr/{A}cs"))
+                self.assertNotIn("ppt/fonts/CourseMeld-Arial-Regular.fntdata", prepared.namelist())
 
 
 if __name__ == "__main__":
