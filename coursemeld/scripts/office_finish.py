@@ -1,10 +1,11 @@
-"""Prepare Arabic Word layout and embed the complete bundled IBM Plex fonts."""
+"""Prepare Office layout and embed the complete bundled IBM Plex fonts."""
 
 import argparse
 from pathlib import Path, PurePosixPath
 import posixpath
 import sys
 from tempfile import TemporaryDirectory
+from unicodedata import bidirectional
 from uuid import UUID, NAMESPACE_URL, uuid5
 from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 
@@ -30,6 +31,7 @@ WORD_FONT = "application/vnd.openxmlformats-officedocument.obfuscatedFont"
 SLIDE_FONT = "application/x-fontdata"
 WORD_STORY = {W + name for name in ("document", "styles", "hdr", "ftr", "comments", "footnotes", "endnotes")}
 DRAWING_STYLES = {A + name for name in ("rPr", "defRPr", "endParaRPr")}
+DRAWING_SHAPE_FILLS = {A + name for name in ("solidFill", "gradFill", "blipFill", "pattFill", "grpFill")}
 
 
 class OfficePackage:
@@ -126,6 +128,16 @@ def office_switch(node, key):
     return node is not None and node.get(key, "1").lower() not in {"false", "off", "0"}
 
 
+def is_rtl_table(table, namespace):
+    rtl = ltr = 0
+    for text in table.iter(namespace + "t"):
+        for character in text.text or "":
+            direction = bidirectional(character)
+            rtl += direction in {"R", "AL"}
+            ltr += direction == "L"
+    return rtl > ltr
+
+
 def align_word_stories(package):
     stories = list(word_stories(package))
     styles = next((root for root in stories if root.tag == W + "styles"), None)
@@ -167,6 +179,66 @@ def align_word_stories(package):
             if rtl:
                 alignment.set(W + "val", "start")
 
+        for table in root.iter(W + "tbl"):
+            if not is_rtl_table(table, W):
+                continue
+            props = table.find(W + "tblPr")
+            if props is None:
+                props = ET.Element(W + "tblPr")
+                table.insert(0, props)
+            direction = props.find(W + "bidiVisual")
+            if direction is None:
+                direction = ordered(props, ET.Element(W + "bidiVisual"), {
+                    W + name for name in ("tblStyle", "tblpPr", "tblOverlap")
+                })
+            direction.set(W + "val", "1")
+
+
+def color_brightness(color):
+    value = color.get("val", "000000")
+    r, g, b = bytes.fromhex(value)
+    return (299 * r + 587 * g + 114 * b) / 1000
+
+
+def prepare_slide_layout(package):
+    for path in package.parts:
+        if not path.startswith("ppt/slides/") or not path.endswith(".xml"):
+            continue
+        root = package.xml(path)
+        data = root.find(P + "cSld")
+        if data is None:
+            continue
+        previous = data.find(P + "bg")
+        if previous is not None:
+            if previous.find(f".//{A}blip") is not None:
+                raise ValueError(f"{path}: move background image into the slide as content before setting a white canvas")
+            previous_color = previous.find(f"{P}bgPr/{A}solidFill/{A}srgbClr")
+            if previous_color is not None and color_brightness(previous_color) < 128:
+                for shape in data.findall(f"{P}spTree/{P}sp"):
+                    props = shape.find(P + "spPr")
+                    if props is not None and any(tag.tag in DRAWING_SHAPE_FILLS for tag in props):
+                        continue
+                    body = shape.find(P + "txBody")
+                    if body is None:
+                        continue
+                    for style in body.iter(*DRAWING_STYLES):
+                        color = style.find(f"{A}solidFill/{A}srgbClr")
+                        if color is not None and color_brightness(color) >= 190:
+                            color.set("val", "0F172A")
+            data.remove(previous)
+        background = ET.Element(P + "bg")
+        fill = ET.SubElement(ET.SubElement(background, P + "bgPr"), A + "solidFill")
+        ET.SubElement(fill, A + "srgbClr", val="FFFFFF")
+        data.insert(0, background)
+
+        for table in data.iter(A + "tbl"):
+            if not is_rtl_table(table, A):
+                continue
+            props = table.find(A + "tblPr")
+            if props is None:
+                props = ET.Element(A + "tblPr")
+                table.insert(0, props)
+            props.set("rtl", "1")
 
 def word_stories(package):
     for path in package.parts:
@@ -358,8 +430,6 @@ def prepare(source, output, final_design):
         raise ValueError("use a separate output file with the same Office extension")
     if suffix not in MAIN_TYPES:
         raise ValueError("use an editable Word or PowerPoint document")
-    if suffix == ".pptx" and not final_design:
-        raise ValueError("PowerPoint preparation requires --final-design")
     inspect_office(source, suffix)
     package = OfficePackage(source)
     root = package.xml(package.main)
@@ -367,6 +437,8 @@ def prepare(source, output, final_design):
         raise ValueError("preparation expects the Word or PowerPoint Transitional Office format")
     if suffix == ".docx":
         align_word_stories(package)
+    else:
+        prepare_slide_layout(package)
     if final_design:
         (embed_word_fonts if suffix == ".docx" else embed_slide_fonts)(package)
         verify_full_fonts(package, suffix)

@@ -16,6 +16,18 @@ SCRIPT = SKILL / "scripts" / "office_finish.py"
 FONTS = SKILL / "assets" / "fonts"
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 P = "{http://schemas.openxmlformats.org/presentationml/2006/main}"
+A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+
+
+def edit_part(source, destination, part_name, edit):
+    with ZipFile(source) as original, ZipFile(destination, "w") as updated:
+        for name in original.namelist():
+            data = original.read(name)
+            if name == part_name:
+                root = ET.fromstring(data)
+                edit(root)
+                data = ET.tostring(root)
+            updated.writestr(name, data)
 
 
 class OfficeFinishTests(unittest.TestCase):
@@ -92,6 +104,68 @@ class OfficeFinishTests(unittest.TestCase):
             with ZipFile(first) as original, ZipFile(second) as updated:
                 self.assertEqual(set(original.namelist()), set(updated.namelist()))
                 self.assertEqual(original.read("word/_rels/fontTable.xml.rels"), updated.read("word/_rels/fontTable.xml.rels"))
+
+    def test_word_arabic_tables_keep_logical_cell_order(self):
+        def add_tables(root):
+            body = root.find(f"{W}body")
+            for cells, direction in ((("الطلب", "زمن التجهيز", "8"), "0"),
+                                     (("Order", "Preparation time", "8"), "0"),
+                                     (("First", "Second"), "1")):
+                table = ET.SubElement(body, f"{W}tbl")
+                properties = ET.SubElement(table, f"{W}tblPr")
+                ET.SubElement(properties, f"{W}bidiVisual", {f"{W}val": direction})
+                row = ET.SubElement(table, f"{W}tr")
+                for text in cells:
+                    cell = ET.SubElement(row, f"{W}tc")
+                    para = ET.SubElement(cell, f"{W}p")
+                    ET.SubElement(ET.SubElement(para, f"{W}r"), f"{W}t").text = text
+
+        with TemporaryDirectory() as folder:
+            seed, source, output = (Path(folder, name) for name in ("seed.docx", "in.docx", "out.docx"))
+            write_document(seed)
+            edit_part(seed, source, "word/document.xml", add_tables)
+            result = self.run_tool("prepare", source, output)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with ZipFile(output) as prepared:
+                root = ET.fromstring(prepared.read("word/document.xml"))
+                self.assertEqual([node.get(f"{W}val") for node in root.iter(f"{W}bidiVisual")], ["1", "0", "1"])
+                self.assertEqual([n.text for n in root.findall(f".//{W}tc/{W}p/{W}r/{W}t")],
+                                 ["الطلب", "زمن التجهيز", "8", "Order", "Preparation time", "8", "First", "Second"])
+
+    def test_early_powerpoint_preparation_whitens_background_and_sets_arabic_table_direction(self):
+        def add_layout(root):
+            slide = root.find(f"{P}cSld")
+            bg = ET.Element(f"{P}bg")
+            fill = ET.SubElement(ET.SubElement(bg, f"{P}bgPr"), f"{A}solidFill")
+            ET.SubElement(fill, f"{A}srgbClr", val="0F172A")
+            slide.insert(0, bg)
+            run = slide.find(f".//{A}r")
+            props = run.find(f"{A}rPr")
+            fill = ET.Element(f"{A}solidFill")
+            ET.SubElement(fill, f"{A}srgbClr", val="FFFFFF")
+            props.insert(0, fill)
+            table = ET.SubElement(slide, f"{A}tbl")
+            ET.SubElement(table, f"{A}tblPr", rtl="0")
+            row = ET.SubElement(table, f"{A}tr")
+            for text in ("الطلب", "زمن التجهيز", "12"):
+                body = ET.SubElement(ET.SubElement(row, f"{A}tc"), f"{A}txBody")
+                para = ET.SubElement(body, f"{A}p")
+                ET.SubElement(ET.SubElement(para, f"{A}r"), f"{A}t").text = text
+
+        with TemporaryDirectory() as folder:
+            seed, source, output = (Path(folder, name) for name in ("seed.pptx", "in.pptx", "out.pptx"))
+            write_presentation(seed)
+            edit_part(seed, source, "ppt/slides/slide1.xml", add_layout)
+            result = self.run_tool("prepare", source, output)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with ZipFile(output) as prepared:
+                root = ET.fromstring(prepared.read("ppt/slides/slide1.xml"))
+                self.assertEqual(root.find(f".//{P}bgPr/{A}solidFill/{A}srgbClr").get("val"), "FFFFFF")
+                self.assertEqual(root.find(f".//{A}rPr/{A}solidFill/{A}srgbClr").get("val"), "0F172A")
+                self.assertEqual(root.find(f".//{A}tblPr").get("rtl"), "1")
+                self.assertEqual([n.text for n in root.findall(f".//{A}tc/{A}txBody/{A}p/{A}r/{A}t")],
+                                 ["الطلب", "زمن التجهيز", "12"])
+                self.assertNotIn("ppt/fonts/CourseMeld-IBMPlexSans-Regular.fntdata", prepared.namelist())
 
 
 if __name__ == "__main__":
