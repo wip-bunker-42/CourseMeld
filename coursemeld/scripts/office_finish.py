@@ -1,0 +1,409 @@
+"""Prepare Arabic Word layout and embed the complete bundled IBM Plex fonts."""
+
+import argparse
+from pathlib import Path, PurePosixPath
+import posixpath
+import sys
+from tempfile import TemporaryDirectory
+from uuid import UUID, NAMESPACE_URL, uuid5
+from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
+
+from lxml import etree as ET
+
+from course_delivery import CONTENT_TYPES, MAIN_TYPES, PACKAGE_RELATIONS, inspect_office, local_name, relationship_target
+
+
+W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+P = "{http://schemas.openxmlformats.org/presentationml/2006/main}"
+A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+RID = f"{{{REL}}}id"
+FONT_DIR = Path(__file__).resolve().parents[1] / "assets" / "fonts"
+LATIN = "IBM Plex Sans"
+ARABIC = "IBM Plex Sans Arabic"
+FAMILIES = {
+    LATIN: ("IBMPlexSans", ("Regular", "Bold", "Italic", "BoldItalic")),
+    ARABIC: ("IBMPlexSansArabic", ("Regular", "Bold")),
+}
+WORD_CONTENT = "application/vnd.openxmlformats-officedocument.wordprocessingml"
+WORD_FONT = "application/vnd.openxmlformats-officedocument.obfuscatedFont"
+SLIDE_FONT = "application/x-fontdata"
+WORD_STORY = {W + name for name in ("document", "styles", "hdr", "ftr", "comments", "footnotes", "endnotes")}
+DRAWING_STYLES = {A + name for name in ("rPr", "defRPr", "endParaRPr")}
+
+
+class OfficePackage:
+    def __init__(self, path):
+        with ZipFile(path) as source:
+            self.parts = {part.filename: source.read(part) for part in source.infolist() if not part.is_dir()}
+        self.changed_xml = {}
+        self.main = self.related("", "officeDocument")
+
+    def xml(self, path):
+        root = self.changed_xml.get(path)
+        if root is None:
+            root = ET.fromstring(self.parts[path], parser=ET.XMLParser(resolve_entities=False, no_network=True))
+            self.changed_xml[path] = root
+        return root
+
+    @staticmethod
+    def relation_path(source):
+        if not source:
+            return "_rels/.rels"
+        path = PurePosixPath(source)
+        return str(path.parent / "_rels" / (path.name + ".rels"))
+
+    def relationships(self, source, create=False):
+        name = self.relation_path(source)
+        if name in self.parts or name in self.changed_xml:
+            return self.xml(name)
+        if create:
+            root = ET.Element(PACKAGE_RELATIONS + "Relationships", nsmap={None: PACKAGE_RELATIONS[1:-1]})
+            self.changed_xml[name] = root
+            return root
+        return ()
+
+    def related(self, source, kind):
+        for rel in self.relationships(source):
+            if rel.get("Type", "").endswith("/" + kind) and rel.get("TargetMode") != "External":
+                return relationship_target(source, rel.get("Target"))
+        return None
+
+    def target_for(self, source, relation_id):
+        for rel in self.relationships(source):
+            if rel.get("Id") == relation_id and rel.get("Type", "").endswith("/font"):
+                if rel.get("TargetMode") != "External":
+                    return relationship_target(source, rel.get("Target"))
+        raise ValueError(f"missing embedded font relationship {relation_id!r} in {source}")
+
+    def link(self, source, kind, target):
+        relationships = self.relationships(source, create=True)
+        kind_uri = f"{REL}/{kind}"
+        used = set()
+        for rel in relationships:
+            used.add(rel.get("Id"))
+            if rel.get("Type") == kind_uri and rel.get("TargetMode") != "External":
+                if relationship_target(source, rel.get("Target")) == target:
+                    return rel.get("Id")
+        index = 1
+        while f"rIdCourseMeld{index}" in used:
+            index += 1
+        relation_id = f"rIdCourseMeld{index}"
+        ET.SubElement(
+            relationships, PACKAGE_RELATIONS + "Relationship", Id=relation_id, Type=kind_uri,
+            Target=posixpath.relpath(target, posixpath.dirname(source) or "."),
+        )
+        return relation_id
+
+    def content_type(self, part, content_type):
+        root = self.xml("[Content_Types].xml")
+        name = "/" + part
+        for override in root.findall(CONTENT_TYPES + "Override"):
+            if override.get("PartName") == name:
+                override.set("ContentType", content_type)
+                return
+        ET.SubElement(root, CONTENT_TYPES + "Override", PartName=name, ContentType=content_type)
+
+    def save(self, output):
+        with ZipFile(output, "w", compression=ZIP_DEFLATED) as archive:
+            for name, data in self.parts.items():
+                if name not in self.changed_xml:
+                    archive.writestr(name, data)
+            for name, root in self.changed_xml.items():
+                archive.writestr(name, ET.tostring(root, encoding="UTF-8", xml_declaration=True))
+
+
+def ordered(parent, child, after):
+    index = 0
+    for i, current in enumerate(parent):
+        if current.tag in after:
+            index = i + 1
+    parent.insert(index, child)
+    return child
+
+
+def office_switch(node, key):
+    return node is not None and node.get(key, "1").lower() not in {"false", "off", "0"}
+
+
+def align_word_stories(package):
+    stories = list(word_stories(package))
+    styles = next((root for root in stories if root.tag == W + "styles"), None)
+    style_index = {} if styles is None else {
+        style.get(W + "styleId"): style for style in styles.findall(W + "style")
+    }
+    default_props = None if styles is None else styles.find(f"{W}docDefaults/{W}pPrDefault/{W}pPr")
+    default_bidi = default_props is not None and office_switch(default_props.find(W + "bidi"), W + "val")
+
+    def style_bidi(style_id):
+        visited = set()
+        while style_id in style_index and style_id not in visited:
+            visited.add(style_id)
+            style = style_index[style_id]
+            flag = style.find(f"{W}pPr/{W}bidi")
+            if flag is not None:
+                return office_switch(flag, W + "val")
+            based_on = style.find(W + "basedOn")
+            style_id = None if based_on is None else based_on.get(W + "val")
+        return default_bidi
+
+    default_style = next((
+        name for name, style in style_index.items()
+        if style.get(W + "type") == "paragraph" and style.get(W + "default") in {"1", "true", "on"}
+    ), None)
+    for root in stories:
+        for props in root.iter(W + "pPr"):
+            alignment = props.find(W + "jc")
+            if alignment is None or alignment.get(W + "val") != "right":
+                continue
+            bidi = props.find(W + "bidi")
+            if bidi is not None:
+                rtl = office_switch(bidi, W + "val")
+            else:
+                parent = props.getparent()
+                style = props.find(W + "pStyle")
+                style_id = parent.get(W + "styleId") or default_style
+                rtl = style_bidi(style.get(W + "val") if style is not None else style_id)
+            if rtl:
+                alignment.set(W + "val", "start")
+
+
+def word_stories(package):
+    for path in package.parts:
+        if path.startswith("word/") and path.endswith(".xml"):
+            root = package.xml(path)
+            if root.tag in WORD_STORY:
+                yield root
+
+
+def word_part(package, kind, tag):
+    part = package.related(package.main, kind)
+    if part:
+        return part, package.xml(part)
+    part = posixpath.join(posixpath.dirname(package.main), f"{kind}.xml")
+    root = ET.Element(W + tag, nsmap={"w": W[1:-1], "r": REL})
+    package.changed_xml[part] = root
+    package.link(package.main, kind, part)
+    package.content_type(part, f"{WORD_CONTENT}.{kind}+xml")
+    return part, root
+
+
+def select_word_fonts(package):
+    _, styles = word_part(package, "styles", "styles")
+    defaults = styles.find(W + "docDefaults")
+    if defaults is None:
+        defaults = ET.Element(W + "docDefaults")
+        styles.insert(0, defaults)
+    props = defaults.find(W + "rPrDefault")
+    if props is None:
+        props = ET.Element(W + "rPrDefault")
+        defaults.insert(0, props)
+    run = props.find(W + "rPr")
+    if run is None:
+        run = ET.SubElement(props, W + "rPr")
+    if run.find(W + "rFonts") is None:
+        run.insert(0, ET.Element(W + "rFonts"))
+
+    stories = list(word_stories(package))
+    if styles not in stories:
+        stories.append(styles)
+    for root in stories:
+        for fonts in root.iter(W + "rFonts"):
+            if fonts.get(W + "ascii", "").lower() in {"symbol", "wingdings", "wingdings 2", "wingdings 3", "webdings"}:
+                continue
+            for attribute in tuple(fonts.attrib):
+                if local_name(attribute).lower() in {"asciitheme", "hansitheme", "cstheme"}:
+                    del fonts.attrib[attribute]
+            for key, value in (("ascii", LATIN), ("hAnsi", LATIN), ("cs", ARABIC)):
+                fonts.set(W + key, value)
+
+
+def obfuscate(data, key):
+    mask = key.bytes[::-1]
+    return bytes(value ^ mask[index % 16] for index, value in enumerate(data[:32])) + data[32:]
+
+
+def embed_word_fonts(package):
+    select_word_fonts(package)
+    table_path, table = word_part(package, "fontTable", "fonts")
+    _, settings = word_part(package, "settings", "settings")
+    prior = {W + name for name in (
+        "writeProtection", "view", "zoom", "removePersonalInformation", "removeDateAndTime",
+        "doNotDisplayPageBoundaries", "displayBackgroundShape", "printPostScriptOverText",
+        "printFractionalCharacterWidth", "printFormsData",
+    )}
+    for flag, value in (("embedTrueTypeFonts", "1"), ("saveSubsetFonts", "0")):
+        node = settings.find(W + flag)
+        if node is None:
+            node = ordered(settings, ET.Element(W + flag), prior)
+        node.set(W + "val", value)
+        prior.update({W + flag, W + "embedSystemFonts"})
+
+    for family, (stem, faces) in FAMILIES.items():
+        font = next((item for item in table.findall(W + "font") if item.get(W + "name") == family), None)
+        if font is None:
+            font = ET.SubElement(table, W + "font", {W + "name": family})
+        for child in tuple(font):
+            if local_name(child.tag).startswith("embed"):
+                font.remove(child)
+        for face in faces:
+            basename = f"{stem}-{face}"
+            part = posixpath.join(posixpath.dirname(table_path), "fonts", f"CourseMeld-{basename}.odttf")
+            key = uuid5(NAMESPACE_URL, "https://github.com/IBM/plex/" + basename)
+            package.parts[part] = obfuscate((FONT_DIR / f"{basename}.ttf").read_bytes(), key)
+            package.content_type(part, WORD_FONT)
+            ET.SubElement(font, W + f"embed{face}", {
+                W + "fontKey": "{" + str(key).upper() + "}",
+                W + "subsetted": "0",
+                RID: package.link(table_path, "font", part),
+            })
+
+
+def select_slide_fonts(package):
+    for path in package.parts:
+        if not path.startswith("ppt/") or not path.endswith(".xml"):
+            continue
+        root = package.xml(path)
+        for run in root.iter(A + "r", A + "fld"):
+            if run.find(A + "rPr") is None:
+                run.insert(0, ET.Element(A + "rPr"))
+        for properties in root.iter(*DRAWING_STYLES):
+            for name, family, following in (
+                ("latin", LATIN, {"ea", "cs", "sym", "hlinkClick", "hlinkMouseOver", "extLst"}),
+                ("cs", ARABIC, {"sym", "hlinkClick", "hlinkMouseOver", "extLst"}),
+            ):
+                font = properties.find(A + name)
+                if font is None:
+                    index = next((i for i, item in enumerate(properties) if local_name(item.tag) in following),
+                                 len(properties))
+                    font = ET.Element(A + name)
+                    properties.insert(index, font)
+                font.set("typeface", family)
+        for scheme in root.iter(A + "fontScheme"):
+            for font in scheme.iter(A + "latin", A + "cs", A + "font"):
+                if font.tag == A + "latin":
+                    font.set("typeface", LATIN)
+                elif font.tag == A + "cs" or font.get("script") == "Arab":
+                    font.set("typeface", ARABIC)
+
+
+def embed_slide_fonts(package):
+    select_slide_fonts(package)
+    root = package.xml(package.main)
+    root.set("embedTrueTypeFonts", "1")
+    root.set("saveSubsetFonts", "0")
+    fonts = root.find(P + "embeddedFontLst")
+    if fonts is None:
+        fonts = ordered(root, ET.Element(P + "embeddedFontLst"), {
+            P + name for name in ("sldMasterIdLst", "notesMasterIdLst", "handoutMasterIdLst", "sldIdLst",
+                                  "sldSz", "notesSz", "smartTags")
+        })
+    for item in tuple(fonts):
+        font = item.find(P + "font")
+        if font is not None and font.get("typeface") in FAMILIES:
+            fonts.remove(item)
+    for family, (stem, faces) in FAMILIES.items():
+        item = ET.SubElement(fonts, P + "embeddedFont")
+        ET.SubElement(item, P + "font", typeface=family)
+        for face in faces:
+            basename = f"{stem}-{face}"
+            part = posixpath.join(posixpath.dirname(package.main), "fonts", f"CourseMeld-{basename}.fntdata")
+            package.parts[part] = (FONT_DIR / f"{basename}.eot").read_bytes()
+            package.content_type(part, SLIDE_FONT)
+            tag = face[0].lower() + face[1:]
+            ET.SubElement(item, P + tag, {RID: package.link(package.main, "font", part)})
+
+
+def verify_full_fonts(package, suffix):
+    word = suffix == ".docx"
+    if word:
+        source = package.related(package.main, "fontTable")
+        settings = package.related(package.main, "settings")
+        if not source or not settings:
+            raise ValueError("missing Word font table or embedding settings")
+        settings = package.xml(settings)
+        if not office_switch(settings.find(W + "embedTrueTypeFonts"), W + "val") or office_switch(
+            settings.find(W + "saveSubsetFonts"), W + "val"
+        ):
+            raise ValueError("Word full-font embedding flags are missing")
+        entries = {item.get(W + "name"): item for item in package.xml(source).findall(W + "font")}
+    else:
+        source = package.main
+        root = package.xml(source)
+        if root.get("embedTrueTypeFonts") not in {"1", "true"} or root.get("saveSubsetFonts") not in {"0", "false"}:
+            raise ValueError("PowerPoint full-font embedding flags are missing")
+        entries = {item.find(P + "font").get("typeface"): item
+                   for item in root.findall(f"{P}embeddedFontLst/{P}embeddedFont") if item.find(P + "font") is not None}
+
+    for family, (stem, faces) in FAMILIES.items():
+        entry = entries.get(family)
+        for face in faces:
+            tag = W + f"embed{face}" if word else P + face[0].lower() + face[1:]
+            node = None if entry is None else entry.find(tag)
+            if node is None:
+                raise ValueError(f"missing full embedded font: {family} {face}")
+            data = package.parts[package.target_for(source, node.get(RID))]
+            if word:
+                if office_switch(node, W + "subsetted") and node.get(W + "subsetted") is not None:
+                    raise ValueError(f"subsetted embedded font: {family} {face}")
+                data = obfuscate(data, UUID(node.get(W + "fontKey", "")))
+            extension = "ttf" if word else "eot"
+            if data != (FONT_DIR / f"{stem}-{face}.{extension}").read_bytes():
+                raise ValueError(f"embedded font differs from the complete bundled font: {family} {face}")
+
+
+def prepare(source, output, final_design):
+    suffix = source.suffix.lower()
+    if suffix != output.suffix.lower() or source.resolve() == output.resolve():
+        raise ValueError("use a separate output file with the same Office extension")
+    if suffix not in MAIN_TYPES:
+        raise ValueError("use an editable Word or PowerPoint document")
+    if suffix == ".pptx" and not final_design:
+        raise ValueError("PowerPoint preparation requires --final-design")
+    inspect_office(source, suffix)
+    package = OfficePackage(source)
+    root = package.xml(package.main)
+    if root.tag != (W + "document" if suffix == ".docx" else P + "presentation"):
+        raise ValueError("preparation expects the Word or PowerPoint Transitional Office format")
+    if suffix == ".docx":
+        align_word_stories(package)
+    if final_design:
+        (embed_word_fonts if suffix == ".docx" else embed_slide_fonts)(package)
+        verify_full_fonts(package, suffix)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=output.parent) as folder:
+        candidate = Path(folder) / output.name
+        package.save(candidate)
+        inspect_office(candidate, suffix)
+        candidate.replace(output)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    create = commands.add_parser("prepare", help="create a checked copy, preserving the input")
+    create.add_argument("source", type=Path)
+    create.add_argument("output", type=Path)
+    create.add_argument("--final-design", action="store_true", help="apply and fully embed the bundled IBM Plex fonts")
+    verify = commands.add_parser("verify", help="verify the full embedded IBM Plex font parts")
+    verify.add_argument("files", type=Path, nargs="+")
+    args = parser.parse_args()
+
+    try:
+        if args.command == "prepare":
+            prepare(args.source, args.output, args.final_design)
+            print(f"PASS: {args.output.name}")
+        else:
+            for path in args.files:
+                suffix = path.suffix.lower()
+                inspect_office(path, suffix)
+                verify_full_fonts(OfficePackage(path), suffix)
+                print(f"PASS: all six full IBM Plex font faces in {path.name}")
+    except (BadZipFile, ET.XMLSyntaxError, KeyError, OSError, ValueError) as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

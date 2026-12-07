@@ -19,19 +19,21 @@
 ## التحقق
 
 ```bash
-python -m pip install 'git+https://github.com/agentskills/agentskills.git#subdirectory=skills-ref' PyYAML
+python -m pip install 'git+https://github.com/agentskills/agentskills.git#subdirectory=skills-ref' PyYAML lxml
 skills-ref validate ./coursemeld
 python -m unittest discover -s tests -v
 git archive --format=zip --output=coursemeld-skill.zip HEAD coursemeld
 python tools/validate_package.py --archive coursemeld-skill.zip
 ```
 
-يوفر المضيف أدوات الوكلاء وفتح ملفات Office. ويمكن تشغيل فحص البنية وحزم ملفات التسليم بواسطة Python دون مكتبات إضافية. حالات القبول اليدوية مخصصة لتجربة المالك في بيئته.
+يوفر المضيف أدوات الوكلاء وفتح ملفات Office. يعمل فحص البنية وحزم التسليم بواسطة Python. يستخدم سكربت محاذاة Word وتضمين IBM Plex مكتبة `lxml`. حالات القبول اليدوية مخصصة لتجربة المالك في بيئته.
 
 ## المؤلف والرخصة
 
 Abdullah Mansour · https://aimansour.com/ · abdullahmansour.marketing@gmail.com
 
-الإصدار 2.1.0 — `wip-bunker-42/CourseMeld`.
+الإصدار 2.1.1 — `wip-bunker-42/CourseMeld`.
 
 [Proprietary Skill End-User License Agreement (EULA)](LICENSE). الرخصة الأصلية مرفقة أيضًا داخل حزمة المهارة.
+
+خطوط IBM Plex المرفقة تُوزّع وفق [رخصة SIL Open Font License 1.1](coursemeld/assets/fonts/OFL.txt).

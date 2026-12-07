@@ -1,2 +1,5 @@
 * text=auto eol=lf
 LICENSE -text !eol
+*.ttf binary
+*.eot binary
+coursemeld/assets/fonts/OFL.txt -text !eol

@@ -16,10 +16,15 @@ MAIN_TYPES = {
 }
 PACKAGE_RELATIONS = "{http://schemas.openxmlformats.org/package/2006/relationships}"
 CONTENT_TYPES = "{http://schemas.openxmlformats.org/package/2006/content-types}"
+OFFICE_RELATION_NAMESPACES = {
+    "{http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+    "{http://purl.oclc.org/ooxml/officeDocument/relationships",
+}
+DIAGRAM_SHAPE = "{http://schemas.openxmlformats.org/drawingml/2006/diagram}shape"
 
 
 def local_name(tag):
-    return tag.rsplit("}", 1)[-1]
+    return tag.rsplit("}", 1)[-1] if isinstance(tag, str) else ""
 
 
 def relationship_target(part, target):
@@ -63,14 +68,36 @@ def inspect_office(stream, suffix):
                 )
                 linked = links.setdefault(source, {})
                 for relation in xml[name].findall(f"{PACKAGE_RELATIONS}Relationship"):
-                    if relation.get("TargetMode") == "External":
-                        continue
-                    target = relationship_target(source, relation.get("Target", ""))
-                    if target not in members:
+                    relation_id = relation.get("Id")
+                    if not relation_id or relation_id in linked:
+                        raise ValueError(f"missing or duplicate Office relationship ID in {name}: {relation_id}")
+                    raw_target = relation.get("Target", "")
+                    external = relation.get("TargetMode") == "External"
+                    target = raw_target if external else relationship_target(source, raw_target)
+                    if not raw_target or (not external and target not in members):
                         raise ValueError(f"missing Office part {target} (from {name})")
-                    linked[relation.get("Id")] = (target, relation.get("Type", ""))
+                    linked[relation_id] = (target, relation.get("Type", ""), external)
 
-            main_parts = [path for path, kind in links.get("", {}).values() if kind.endswith("/officeDocument")]
+            for name, root in xml.items():
+                if not name.endswith(".xml"):
+                    continue
+                linked = links.get(name, {})
+                for element in root.iter():
+                    for attribute, relation_id in element.attrib.items():
+                        namespace, _, kind = attribute.partition("}")
+                        if namespace not in OFFICE_RELATION_NAMESPACES:
+                            continue
+                        if not relation_id and kind == "blip" and element.tag == DIAGRAM_SHAPE:
+                            continue  # A SmartArt layout shape can omit its optional image.
+                        if relation_id not in linked:
+                            raise ValueError(f"missing Office relationship {relation_id!r} in {name} ({kind})")
+                        if kind == "embed" and linked[relation_id][2]:
+                            raise ValueError(f"external Office relationship {relation_id!r} used for an embed in {name}")
+
+            main_parts = [
+                path for path, kind, external in links.get("", {}).values()
+                if kind.endswith("/officeDocument") and not external
+            ]
             if len(main_parts) != 1:
                 raise ValueError("expected one main Office document relationship")
             main_path = main_parts[0]
@@ -96,9 +123,9 @@ def inspect_office(stream, suffix):
                     raise ValueError("PowerPoint presentation has no slides")
                 for slide in slides:
                     slide_id = next((value for key, value in slide.attrib.items() if key.endswith("}id")), None)
-                    target, kind = links.get(main_path, {}).get(slide_id, ("", ""))
+                    target, kind, external = links.get(main_path, {}).get(slide_id, ("", "", False))
                     slide_xml = xml.get(target)
-                    if not kind.endswith("/slide") or slide_xml is None or local_name(slide_xml.tag) != "sld":
+                    if external or not kind.endswith("/slide") or slide_xml is None or local_name(slide_xml.tag) != "sld":
                         raise ValueError(f"invalid PowerPoint slide relationship: {slide_id}")
     except BadZipFile as error:
         raise ValueError("Office file is not a readable ZIP package") from error

@@ -11,7 +11,7 @@ RELATIONS = "http://schemas.openxmlformats.org/package/2006/relationships"
 OFFICE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 
 
-def write_presentation(path, *, slide=True, images=True):
+def write_presentation(path, *, slide=True, images=True, picture_reference="rId1"):
     p = "http://schemas.openxmlformats.org/presentationml/2006/main"
     with ZipFile(path, "w") as archive:
         archive.writestr(
@@ -37,7 +37,14 @@ def write_presentation(path, *, slide=True, images=True):
             f'Type="{OFFICE}/slide" Target="slides/slide1.xml"/></Relationships>',
         )
         if slide:
-            archive.writestr("ppt/slides/slide1.xml", f'<p:sld xmlns:p="{p}"><p:cSld/></p:sld>')
+            archive.writestr(
+                "ppt/slides/slide1.xml",
+                f'<p:sld xmlns:p="{p}" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+                f'xmlns:r="{OFFICE}"><p:cSld><p:spTree><p:pic><p:blipFill>'
+                f'<a:blip r:embed="{picture_reference}"/></p:blipFill></p:pic>'
+                '<p:sp><p:txBody><a:p><a:r><a:rPr><a:hlinkClick r:id="rId2"/></a:rPr>'
+                '<a:t>Link</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>',
+            )
             archive.writestr(
                 "ppt/slides/_rels/slide1.xml.rels",
                 f'<Relationships xmlns="{RELATIONS}"><Relationship Id="rId1" '
@@ -47,6 +54,11 @@ def write_presentation(path, *, slide=True, images=True):
             )
         if images:
             archive.writestr("ppt/media/Figure one.png", b"image data")
+        archive.writestr(
+            "ppt/diagrams/layout1.xml",
+            '<dgm:layoutDef xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" '
+            f'xmlns:r="{OFFICE}"><dgm:layoutNode><dgm:shape r:blip=""/></dgm:layoutNode></dgm:layoutDef>',
+        )
 
 
 def write_document(path):
@@ -116,6 +128,18 @@ class CourseDeliveryTests(unittest.TestCase):
             result = self.run_tool("check", slides)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("Office", result.stderr)
+
+    def test_rejects_an_image_reference_with_no_matching_relationship(self):
+        with TemporaryDirectory() as folder:
+            slides = Path(folder, "Slides.pptx")
+            output = Path(folder, "Review.zip")
+            write_presentation(slides, picture_reference="rIdMissingPicture")
+            for args in (("check", slides), ("pack", output, slides)):
+                with self.subTest(command=args[0]):
+                    result = self.run_tool(*args)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("rIdMissingPicture", result.stderr)
+            self.assertFalse(output.exists())
 
 
 if __name__ == "__main__":

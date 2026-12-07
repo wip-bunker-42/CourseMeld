@@ -7,7 +7,7 @@ compatibility: تتطلب بيئة وكيلية تدعم تشغيل وكلاء �
 metadata:
   title: CourseMeld — AI Training Course Generator
   author: Abdullah Mansour
-  version: '2.1.0'
+  version: '2.1.1'
   website: https://aimansour.com/
   email: abdullahmansour.marketing@gmail.com
   repository: https://github.com/wip-bunker-42/CourseMeld
