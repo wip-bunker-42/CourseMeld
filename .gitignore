@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.venv/
+.DS_Store
+/CourseMeld.zip
+/coursemeld-skill.zip
+/dist/

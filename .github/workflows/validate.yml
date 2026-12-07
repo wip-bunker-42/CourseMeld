@@ -1,0 +1,15 @@
+name: Validate Agent Skill
+on: [push, pull_request, workflow_dispatch]
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install 'git+https://github.com/agentskills/agentskills.git#subdirectory=skills-ref' PyYAML
+      - run: skills-ref validate ./coursemeld
+      - run: python -m unittest discover -s tests -v
+      - run: git archive --format=zip --output=coursemeld-skill.zip HEAD coursemeld
+      - run: python tools/validate_package.py --archive coursemeld-skill.zip
